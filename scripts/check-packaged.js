@@ -15,7 +15,10 @@ const dist = path.join(__dirname, '..', 'dist');
 const exe = {
   win32: () => path.join(dist, 'win-unpacked', `${NAME}.exe`),
   darwin: () => {
-    const dir = fs.readdirSync(dist).find((d) => d.startsWith('mac') && fs.existsSync(path.join(dist, d, `${NAME}.app`)));
+    // A full mac build has dist/mac (x64) and dist/mac-arm64: run the one for this CPU.
+    const dirs = fs.readdirSync(dist).filter((d) => d.startsWith('mac') && fs.existsSync(path.join(dist, d, `${NAME}.app`)));
+    const native = process.arch === 'x64' ? ['mac', 'mac-x64'] : [`mac-${process.arch}`];
+    const dir = dirs.find((d) => native.includes(d)) || dirs[0];
     if (!dir) throw new Error(`No ${NAME}.app under ${dist}`);
     return path.join(dist, dir, `${NAME}.app`, 'Contents', 'MacOS', NAME);
   },
