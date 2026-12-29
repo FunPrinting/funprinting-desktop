@@ -52,7 +52,14 @@ jobs:
 
       - name: Build (macOS, arm64 + x64)
         if: runner.os == 'macOS'
-        run: npx electron-builder ${{ matrix.flags }} --publish never
+        # GitHub sets a missing secret to an empty string, and electron-builder reads an empty
+        # CSC_LINK as a path (the repo folder). So only export the signing values that exist;
+        # without them electron-builder.cjs signs ad hoc.
+        run: |
+          for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            [ -z "${!v}" ] && unset "$v"
+          done
+          npx electron-builder ${{ matrix.flags }} --publish never
         env:
           GH_TOKEN: ${{ github.token }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
