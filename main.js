@@ -4,14 +4,31 @@
  *
  * The main window loads the website (FUNPRINTING_WEB_URL) so every page works exactly as in a
  * browser, and new website features reach the app without a desktop release. The shell adds
- * native extras: remembered window size, offline page, single instance and --self-test.
+ * native extras: Google sign-in through the system browser (lib/auth-bridge.js),
+ * funprinting-desktop:// deep links, remembered window size, offline page, single instance
+ * and --self-test.
  *
  * Security model: see README.md ("Security model").
  */
 const fs = require('node:fs');
 const path = require('node:path');
-const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, nativeTheme, net, protocol, screen, session, shell } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Notification,
+  clipboard,
+  dialog,
+  ipcMain,
+  nativeTheme,
+  net,
+  protocol,
+  screen,
+  session,
+  shell,
+} = require('electron');
 const policy = require('./lib/url-policy');
+const { createAuthBridge, deviceNameFor } = require('./lib/auth-bridge');
 const { allowPermissionRequest, allowPermissionCheck } = require('./lib/permissions');
 const { restoreBounds, serializeState, MIN_SIZE } = require('./lib/window-state');
 const { runChecks, APP_ID } = require('./lib/self-test');
@@ -92,6 +109,10 @@ function startApp() {
   let quitting = false;
   /** @type {string | null} */
   let lastAppUrl = null;
+  /** @type {ReturnType<typeof createAuthBridge> | null} */
+  let auth = null;
+  /** @type {string[]} */
+  const pendingDeepLinks = [];
 
   // ─── Small prefs file in userData ────────────────────────────────────────
 
@@ -185,13 +206,71 @@ function startApp() {
     void win.loadURL(OFFLINE_URL).catch(() => {});
   }
 
+  // ─── Google sign-in through the system browser ───────────────────────────
+
+  function startGoogleSignIn() {
+    if (!auth) return;
+    const opened = auth.start();
+    if (opened && Notification.isSupported()) {
+      new Notification({
+        title: 'Continue in your browser',
+        body: 'Choose your Google account in the browser. FunPrinting signs you in when you are done.',
+        silent: true,
+      }).show();
+    }
+  }
+
+  async function finishGoogleSignIn(link) {
+    const win = showMainWindow();
+    const result = auth ? await auth.handleCallback(link) : { ok: false, ignored: true, code: 'not_ready' };
+    if (result.ok) {
+      // The window session now has the website's session cookie: reload to show it.
+      const current = win.isDestroyed() ? '' : win.webContents.getURL();
+      if (policy.isAppUrl(current, WEB_ORIGIN) && !new URL(current).pathname.startsWith('/auth/')) win.webContents.reload();
+      else void win.loadURL(`${WEB_ORIGIN}/`).catch(() => {});
+      return;
+    }
+    console.warn('[auth] Google sign-in did not finish:', result.code);
+    // Links this app did not ask for (old tab, crafted link) only bring the window forward.
+    if (result.ignored) return;
+    /** @type {Electron.MessageBoxOptions} */
+    const options = {
+      type: 'error',
+      title: 'Google sign-in',
+      message: 'Google sign-in did not finish.',
+      detail: String(result.message || '').slice(0, 300),
+    };
+    void (win.isDestroyed() ? dialog.showMessageBox(options) : dialog.showMessageBox(win, options));
+  }
+
+  // ─── Deep links ──────────────────────────────────────────────────────────
+
+  function handleDeepLink(raw) {
+    if (!app.isReady()) {
+      if (pendingDeepLinks.length < 5) pendingDeepLinks.push(raw);
+      return;
+    }
+    const link = policy.parseDeepLink(raw);
+    if (!link) {
+      console.warn('[deeplink] ignored:', String(raw).slice(0, 200));
+      showMainWindow();
+      return;
+    }
+    if (link.kind === 'auth' || link.kind === 'auth-error') void finishGoogleSignIn(link);
+    else if (link.kind === 'open') openAppPath(link.path);
+  }
+
+  function flushDeepLinks() {
+    while (pendingDeepLinks.length) handleDeepLink(pendingDeepLinks.shift());
+  }
+
   // ─── Guards applied to every webContents ─────────────────────────────────
 
   /** Act on a URL the window must not load itself. */
   function routeOutside(url, kind) {
     if (kind === 'google') {
-      // Google blocks sign-in inside embedded browsers.
-      console.warn('[auth] Google sign-in is not available in this build');
+      // Google blocks sign-in inside embedded browsers (NextAuth start or accounts.google.com).
+      startGoogleSignIn();
     } else if (kind === 'payment' || kind === 'external') {
       openExternalSafe(url);
     } else {
@@ -426,14 +505,48 @@ function startApp() {
     { scheme: LOCAL_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: false, corsEnabled: false } },
   ]);
 
-  app.on('second-instance', () => showMainWindow());
+  if (process.defaultApp && process.argv.length >= 2) {
+    // `electron .` in development: register the dev binary with this app's path.
+    app.setAsDefaultProtocolClient(policy.DESKTOP_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
+  } else {
+    app.setAsDefaultProtocolClient(policy.DESKTOP_SCHEME);
+  }
+
+  // macOS delivers links here, possibly before "ready".
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    handleDeepLink(url);
+  });
+
+  // Windows/Linux deliver links as argv of a second launch.
+  app.on('second-instance', (_event, argv) => {
+    const link = policy.findDeepLinkArg(argv);
+    if (link) handleDeepLink(link);
+    else showMainWindow();
+  });
   app.on('web-contents-created', (_event, contents) => attachGuards(contents));
 
   app.whenReady().then(() => {
+    const ses = session.defaultSession;
+    auth = createAuthBridge({
+      webOrigin: WEB_ORIGIN,
+      // Electron's net.fetch: system proxy settings, and with credentials 'omit' it neither
+      // sends nor stores cookies, so the bridge applies the session cookie itself.
+      fetch: (url, init) => net.fetch(url, init),
+      cookies: ses.cookies,
+      openExternal: (url) => shell.openExternal(url),
+      deviceName: deviceNameFor(process.platform, process.arch),
+      appVersion: app.getVersion(),
+    });
     configureSession();
     registerLocalProtocol();
     registerIpc();
     createWindow();
+
+    // Windows/Linux first launch from a link.
+    const startupLink = policy.findDeepLinkArg(process.argv);
+    if (startupLink) pendingDeepLinks.push(startupLink);
+    flushDeepLinks();
     app.on('activate', () => showMainWindow());
   });
 
