@@ -5,8 +5,8 @@
  * The main window loads the website (FUNPRINTING_WEB_URL) so every page works exactly as in a
  * browser, and new website features reach the app without a desktop release. The shell adds
  * native extras: Google sign-in through the system browser (lib/auth-bridge.js),
- * funprinting-desktop:// deep links, remembered window size, offline page, single instance
- * and --self-test.
+ * funprinting-desktop:// deep links, tray, app menu, notification clicks, drag and drop to
+ * /order, remembered window size, offline page, single instance and --self-test.
  *
  * Security model: see README.md ("Security model").
  */
@@ -17,9 +17,11 @@ const {
   BrowserWindow,
   Menu,
   Notification,
+  Tray,
   clipboard,
   dialog,
   ipcMain,
+  nativeImage,
   nativeTheme,
   net,
   protocol,
@@ -29,6 +31,7 @@ const {
 } = require('electron');
 const policy = require('./lib/url-policy');
 const { createAuthBridge, deviceNameFor } = require('./lib/auth-bridge');
+const { trayTemplate, appMenuTemplate, closeAction } = require('./lib/menus');
 const { allowPermissionRequest, allowPermissionCheck } = require('./lib/permissions');
 const { restoreBounds, serializeState, MIN_SIZE } = require('./lib/window-state');
 const { runChecks, APP_ID } = require('./lib/self-test');
@@ -106,6 +109,8 @@ function startApp() {
 
   /** @type {BrowserWindow | null} */
   let mainWindow = null;
+  /** @type {Tray | null} */
+  let tray = null;
   let quitting = false;
   /** @type {string | null} */
   let lastAppUrl = null;
@@ -149,7 +154,26 @@ function startApp() {
     if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
+    updateTrayMenu();
     return win;
+  }
+
+  function toggleMainWindow() {
+    const win = liveWindow();
+    if (win && win.isVisible() && !win.isMinimized()) {
+      win.hide();
+      updateTrayMenu();
+    } else {
+      showMainWindow();
+    }
+  }
+
+  function focusWindow(win) {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    updateTrayMenu();
   }
 
   /** Load a website URL in the main window (validated here). */
@@ -198,6 +222,24 @@ function startApp() {
       void win.loadURL(target).catch(() => {});
     }
     return ok;
+  }
+
+  function reloadMain(ignoreCache) {
+    const win = liveWindow();
+    if (!win) return;
+    if (isOnOfflinePage(win)) void retryOnline();
+    else if (ignoreCache) win.webContents.reloadIgnoringCache();
+    else win.webContents.reload();
+  }
+
+  function goBack() {
+    const win = liveWindow();
+    if (win && win.webContents.navigationHistory.canGoBack()) win.webContents.navigationHistory.goBack();
+  }
+
+  function goForward() {
+    const win = liveWindow();
+    if (win && win.webContents.navigationHistory.canGoForward()) win.webContents.navigationHistory.goForward();
   }
 
   function showOfflinePage() {
@@ -424,8 +466,43 @@ function startApp() {
     return Boolean(win && event.sender === win.webContents && frame && !frame.parent && senderUrl(event).startsWith(OFFLINE_URL));
   }
 
+  function fromAppPage(event) {
+    // Main frame of the configured website origin only (the preload exposes the calls there only).
+    const frame = event.senderFrame;
+    if (!frame || frame.parent) return false;
+    try {
+      return new URL(senderUrl(event)).origin === WEB_ORIGIN;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Allow one call per `ms` (page script could otherwise spam focus or navigation). */
+  function rateLimited(ms) {
+    let last = 0;
+    return () => {
+      if (Date.now() - last < ms) return true;
+      last = Date.now();
+      return false;
+    };
+  }
+
   function registerIpc() {
     ipcMain.handle('fp:retry-online', async (event) => (fromOfflinePage(event) ? retryOnline() : false));
+
+    // Clicking a web notification brings its window forward (see preload.js).
+    const focusLimited = rateLimited(1000);
+    ipcMain.on('fp:focus-window', (event) => {
+      if (!fromAppPage(event) || focusLimited()) return;
+      focusWindow(BrowserWindow.fromWebContents(event.sender));
+    });
+
+    // A file dropped outside the page's drop zones: open the order page (see preload.js).
+    const dropLimited = rateLimited(1000);
+    ipcMain.on('fp:open-order', (event) => {
+      if (!fromAppPage(event) || dropLimited()) return;
+      openAppPath('/order');
+    });
   }
 
   // ─── Main window ─────────────────────────────────────────────────────────
@@ -443,7 +520,11 @@ function startApp() {
       icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
       backgroundColor: nativeTheme.shouldUseDarkColors ? '#000000' : '#ffffff',
       autoHideMenuBar: true,
-      webPreferences: secureWebPreferences(),
+      webPreferences: {
+        ...secureWebPreferences(),
+        // Keep chat and order-status polling and notifications timely while hidden in the tray.
+        backgroundThrottling: false,
+      },
     });
     mainWindow = win;
 
@@ -469,10 +550,26 @@ function startApp() {
     win.on('move', saveSoon);
     win.on('maximize', saveSoon);
     win.on('unmaximize', saveSoon);
-    win.on('close', () => saveState());
+    win.on('close', (event) => {
+      saveState();
+      if (closeAction(process.platform, Boolean(tray), quitting) !== 'hide') return;
+      event.preventDefault();
+      win.hide();
+      updateTrayMenu();
+      if (isWindows && !readPrefs().trayHintShown && Notification.isSupported()) {
+        writePrefs({ trayHintShown: true });
+        new Notification({
+          title: 'FunPrinting is still running',
+          body: 'Open it again from the tray icon. Use Quit in the tray menu to close it.',
+        }).show();
+      }
+    });
     win.on('closed', () => {
       if (mainWindow === win) mainWindow = null;
+      updateTrayMenu();
     });
+    win.on('show', updateTrayMenu);
+    win.on('hide', updateTrayMenu);
 
     const wc = win.webContents;
     wc.on('did-navigate', (_e, url) => {
@@ -490,6 +587,57 @@ function startApp() {
 
     void win.loadURL(`${WEB_ORIGIN}/`).catch(() => {});
     return win;
+  }
+
+  // ─── Menu and tray ───────────────────────────────────────────────────────
+
+  function openInBrowser() {
+    const win = liveWindow();
+    const url = win ? win.webContents.getURL() : '';
+    openExternalSafe(policy.isAppUrl(url, WEB_ORIGIN) ? url : `${WEB_ORIGIN}/`);
+  }
+
+  function buildMenu() {
+    const template = appMenuTemplate({
+      isMac,
+      isPackaged: app.isPackaged,
+      appName: app.name,
+      actions: { open: openAppPath, checkForUpdates: () => checkForUpdates(true), reload: reloadMain, back: goBack, forward: goForward, openInBrowser },
+    });
+    Menu.setApplicationMenu(Menu.buildFromTemplate(/** @type {any} */ (template)));
+  }
+
+  function updateTrayMenu() {
+    if (!tray) return;
+    const win = liveWindow();
+    const visible = Boolean(win && win.isVisible() && !win.isMinimized());
+    const template = trayTemplate({
+      visible,
+      actions: { toggle: toggleMainWindow, open: openAppPath, checkForUpdates: () => checkForUpdates(true), quit: () => app.quit() },
+    });
+    tray.setContextMenu(Menu.buildFromTemplate(/** @type {any} */ (template)));
+  }
+
+  function createTray() {
+    try {
+      // macOS: black template image (the menu bar tints it; @2x is picked up automatically).
+      // Windows/Linux: the colour icon.
+      const trayFile = path.join(__dirname, 'assets', isMac ? 'trayTemplate.png' : 'tray.png');
+      if (!fs.existsSync(trayFile)) return;
+      const image = nativeImage.createFromPath(trayFile);
+      if (isMac) image.setTemplateImage(true);
+      tray = new Tray(isMac ? image : image.resize({ width: 16, height: 16 }));
+      tray.setToolTip('FunPrinting');
+      // macOS shows the menu on click; Windows/Linux toggle the window on click.
+      if (!isMac) tray.on('click', toggleMainWindow);
+      updateTrayMenu();
+    } catch {
+      tray = null;
+    }
+  }
+
+  function checkForUpdates(manual) {
+    if (manual) void dialog.showMessageBox({ type: 'info', title: 'Updates', message: 'Update checks run in installed releases only.' });
   }
 
   // ─── App lifecycle ───────────────────────────────────────────────────────
@@ -541,6 +689,8 @@ function startApp() {
     configureSession();
     registerLocalProtocol();
     registerIpc();
+    buildMenu();
+    createTray();
     createWindow();
 
     // Windows/Linux first launch from a link.
