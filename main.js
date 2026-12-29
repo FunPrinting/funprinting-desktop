@@ -6,7 +6,8 @@
  * browser, and new website features reach the app without a desktop release. The shell adds
  * native extras: Google sign-in through the system browser (lib/auth-bridge.js),
  * funprinting-desktop:// deep links, tray, app menu, notification clicks, drag and drop to
- * /order, remembered window size, offline page, single instance and --self-test.
+ * /order, auto-update (lib/updater.js), remembered window size, offline page, single
+ * instance and --self-test.
  *
  * Security model: see README.md ("Security model").
  */
@@ -32,6 +33,7 @@ const {
 const policy = require('./lib/url-policy');
 const { createAuthBridge, deviceNameFor } = require('./lib/auth-bridge');
 const { trayTemplate, appMenuTemplate, closeAction } = require('./lib/menus');
+const { createUpdater } = require('./lib/updater');
 const { allowPermissionRequest, allowPermissionCheck } = require('./lib/permissions');
 const { restoreBounds, serializeState, MIN_SIZE } = require('./lib/window-state');
 const { runChecks, APP_ID } = require('./lib/self-test');
@@ -116,6 +118,8 @@ function startApp() {
   let lastAppUrl = null;
   /** @type {ReturnType<typeof createAuthBridge> | null} */
   let auth = null;
+  /** @type {ReturnType<typeof createUpdater> | null} */
+  let updates = null;
   /** @type {string[]} */
   const pendingDeepLinks = [];
 
@@ -636,8 +640,26 @@ function startApp() {
     }
   }
 
+  // ─── Auto-update (electron-updater, GitHub Releases) ─────────────────────
+
+  function setupUpdater() {
+    // Loaded here so --self-test and early failures do not depend on it.
+    const { autoUpdater } = require('electron-updater');
+    updates = createUpdater({
+      autoUpdater,
+      dialog,
+      isPackaged: app.isPackaged,
+      currentVersion: app.getVersion(),
+      getWindow: liveWindow,
+      beforeQuitAndInstall: () => {
+        quitting = true;
+      },
+    });
+    updates.start();
+  }
+
   function checkForUpdates(manual) {
-    if (manual) void dialog.showMessageBox({ type: 'info', title: 'Updates', message: 'Update checks run in installed releases only.' });
+    if (updates) updates.check(manual);
   }
 
   // ─── App lifecycle ───────────────────────────────────────────────────────
@@ -697,11 +719,13 @@ function startApp() {
     const startupLink = policy.findDeepLinkArg(process.argv);
     if (startupLink) pendingDeepLinks.push(startupLink);
     flushDeepLinks();
+    setupUpdater();
     app.on('activate', () => showMainWindow());
   });
 
   app.on('before-quit', () => {
     quitting = true;
+    if (updates) updates.stop();
   });
 
   app.on('window-all-closed', () => {
