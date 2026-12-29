@@ -1,0 +1,26 @@
+{
+  "name": "funprinting-desktop",
+  "version": "1.0.0",
+  "description": "FunPrinting desktop app for customers: the FunPrinting website in a secure native window.",
+  "main": "main.js",
+  "type": "commonjs",
+  "private": true,
+  "license": "UNLICENSED",
+  "author": "FunPrinting",
+  "homepage": "https://funprintingstore.vercel.app",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test \"test/**/*.test.js\"",
+    "check": "node scripts/syntax-check.js && npm test",
+    "dist": "electron-builder --publish never",
+    "pack": "electron-builder --dir --publish never",
+    "check:packaged": "node scripts/check-packaged.js"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "electron": "^44.5.1",
+    "electron-builder": "^26.18.0"
+  }
+}
